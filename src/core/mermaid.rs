@@ -3,17 +3,26 @@ use regex::Regex;
 /// Preprocess mermaid source to fix known incompatibilities with mermaid-rs-renderer.
 /// This increases the success rate of the native Rust renderer across all backends.
 fn preprocess_mermaid_source(source: &str) -> String {
+    let trimmed = source.trim_start();
+    let is_er = trimmed.starts_with("erDiagram");
+
     let mut result = String::with_capacity(source.len());
     for line in source.lines() {
         let processed = line
             // Replace HTML line breaks in node labels with spaces
             .replace("<br/>", " ")
             .replace("<br>", " ")
-            .replace("<br />", " ")
-            // Replace bidirectional arrows (not supported) with unidirectional
-            .replace("<-->", "---")
-            .replace("x--x", "---")
-            .replace("o--o", "---");
+            .replace("<br />", " ");
+        // Only replace bidirectional arrows in non-ER diagrams.
+        // ER relationship syntax (e.g. }o--o{) uses these character sequences.
+        let processed = if is_er {
+            processed
+        } else {
+            processed
+                .replace("<-->", "---")
+                .replace("x--x", "---")
+                .replace("o--o", "---")
+        };
         result.push_str(&processed);
         result.push('\n');
     }
@@ -24,6 +33,7 @@ fn preprocess_mermaid_source(source: &str) -> String {
 /// First preprocesses the source to fix common incompatibilities,
 /// then catches panics from mermaid-rs-renderer (which can panic on some inputs).
 /// Suppresses stderr to prevent panic backtraces from corrupting TUI terminal output.
+/// The returned SVG is sanitized to fix invalid attributes from mermaid-rs-renderer.
 pub fn render_mermaid_to_svg(source: &str) -> Result<String, String> {
     // Suppress stderr during rendering — the mermaid renderer can print panic
     // backtraces/errors to stderr which corrupts the terminal in TUI mode.
@@ -33,16 +43,61 @@ pub fn render_mermaid_to_svg(source: &str) -> Result<String, String> {
     let preprocessed = preprocess_mermaid_source(source);
     let preprocessed_clone = preprocessed.clone();
     match std::panic::catch_unwind(|| mermaid_rs_renderer::render(&preprocessed_clone)) {
-        Ok(Ok(svg)) => return Ok(svg),
+        Ok(Ok(svg)) => return Ok(sanitize_svg_attributes(&svg)),
         _ => {}
     }
     // Fall back to original source (in case preprocessing made things worse)
     let source = source.to_string();
     match std::panic::catch_unwind(|| mermaid_rs_renderer::render(&source)) {
-        Ok(Ok(svg)) => Ok(svg),
+        Ok(Ok(svg)) => Ok(sanitize_svg_attributes(&svg)),
         Ok(Err(e)) => Err(format!("{}", e)),
         Err(_) => Err("mermaid renderer panicked (unsupported diagram syntax)".to_string()),
     }
+}
+
+/// Fix invalid SVG from mermaid-rs-renderer: unescaped double quotes inside
+/// attribute values like font-family="Inter, -apple-system, "Segoe UI", sans-serif".
+/// A naive regex can't match these because the inner quotes break the attribute boundary.
+/// Instead, we scan byte-by-byte for font-family=" and replace inner quotes with single quotes.
+fn sanitize_svg_attributes(svg: &str) -> String {
+    let needle = b"font-family=\"";
+    let bytes = svg.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + needle.len() < bytes.len() && &bytes[i..i + needle.len()] == needle {
+            // Copy the font-family=" prefix as-is
+            result.extend_from_slice(needle);
+            i += needle.len();
+
+            // Scan forward for the true closing quote: " followed by space, /, or >
+            // Replace any inner double quotes with single quotes
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    // Check if this is the closing quote (next char is space, /, >, or end)
+                    let next = if i + 1 < bytes.len() { bytes[i + 1] } else { b'>' };
+                    if next == b' ' || next == b'/' || next == b'>' {
+                        result.push(b'"'); // closing quote
+                        i += 1;
+                        break;
+                    } else {
+                        result.push(b'\''); // inner quote, replace with single
+                        i += 1;
+                    }
+                } else {
+                    result.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    // Safety: we only replaced ASCII " with ASCII ', so UTF-8 validity is preserved
+    String::from_utf8(result).unwrap_or_else(|_| svg.to_string())
 }
 
 /// Temporarily redirect stderr to /dev/null. Restores on drop.
@@ -116,11 +171,19 @@ pub fn preprocess_mermaid_for_egui(markdown: &str) -> String {
     re.replace_all(markdown, |caps: &regex::Captures| {
         let source = &caps[1];
         match render_mermaid_to_svg(source) {
-            Ok(svg) => match svg_to_png_base64(&svg) {
-                Ok(b64) => format!("![mermaid diagram](data:image/png;base64,{})", b64),
-                Err(_) => format!("> **◇ Mermaid Diagram** *(SVG to PNG conversion failed)*\n\n```\n{}```", source),
+            Ok(svg) => {
+                match svg_to_png_base64(&svg) {
+                    Ok(b64) => {
+                        format!("![mermaid diagram](data:image/png;base64,{})", b64)
+                    },
+                    Err(_) => {
+                        format!("> **◇ Mermaid Diagram** *(SVG to PNG conversion failed)*\n\n```\n{}```", source)
+                    },
+                }
             },
-            Err(_) => format!("> **◇ Mermaid Diagram** *(unsupported by native renderer)*\n\n```\n{}```", source),
+            Err(_) => {
+                format!("> **◇ Mermaid Diagram** *(unsupported by native renderer)*\n\n```\n{}```", source)
+            },
         }
     })
     .to_string()
@@ -233,6 +296,34 @@ mod tests {
         let encoded = html_encode(original);
         let decoded = html_decode(&encoded);
         assert_eq!(decoded, original);
+    }
+
+    // --- sanitize_svg_attributes tests ---
+
+    #[test]
+    fn sanitize_fixes_unescaped_font_family_quotes() {
+        let bad = r#"<text font-family="Inter, "Segoe UI", sans-serif" font-size="14">"#;
+        let fixed = sanitize_svg_attributes(bad);
+        assert_eq!(fixed, r#"<text font-family="Inter, 'Segoe UI', sans-serif" font-size="14">"#);
+    }
+
+    #[test]
+    fn sanitize_handles_multiple_quoted_fonts() {
+        let bad = r#"<text font-family="Inter, "Segoe UI", "Helvetica Neue", sans-serif">"#;
+        let fixed = sanitize_svg_attributes(bad);
+        assert_eq!(fixed, r#"<text font-family="Inter, 'Segoe UI', 'Helvetica Neue', sans-serif">"#);
+    }
+
+    #[test]
+    fn sanitize_leaves_valid_svg_unchanged() {
+        let good = r#"<text font-family="Inter, sans-serif" font-size="14">"#;
+        assert_eq!(sanitize_svg_attributes(good), good);
+    }
+
+    #[test]
+    fn sanitize_no_font_family() {
+        let svg = r#"<rect x="0" y="0" width="100" height="100"/>"#;
+        assert_eq!(sanitize_svg_attributes(svg), svg);
     }
 
     // --- preprocess_mermaid_source tests ---
